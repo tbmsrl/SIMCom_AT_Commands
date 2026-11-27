@@ -24,17 +24,26 @@ static const char *TAG = "mqtt_at";
  * que se pierde el ciclo igual y encima se paga mas radio en el siguiente. */
 #define MQTT_SERVICE_MAX_RESP_MS      12000U
 
+/* [DISC-URC] AT+CMQTTDISC no tiene Max Response Time en el manual (18.2.9): el tope lo
+ * pone el <timeout> que se le pasa, y al vencer el modem contesta el error el mismo.
+ * Nuestro reloj arranca antes que el del modem (al mandar el comando, no al recibirlo),
+ * y la URC tarda en volver. Ese desfasaje es de pocos ms (~2 ms por linea a 115200,
+ * mas 20 ms de granularidad de wait_resp_for). El margen es un orden de magnitud mas,
+ * para no cortar justo cuando el modem esta por avisar que fallo. Solo se paga si el
+ * modem ya agoto su propio timeout. */
+#define MQTT_DISC_URC_MARGIN_MS       200U
+
 static simcom_responses_err_t mqtt_read_urc(const char *key_word, char *resp, char **data);
 
 /**
- * [START-URC] Lo que queda del presupuesto de MQTT_SERVICE_MAX_RESP_MS desde t0.
+ * [START-URC] Lo que queda de un presupuesto de budget_ms contado desde t0.
  * Nunca devuelve 0: wait_resp_for(0) significa "timeout por defecto", no "nada".
  * Con 1 ms igual revisa el buffer una vez antes de rendirse.
  */
-static uint32_t mqtt_service_remaining_ms(TickType_t t0)
+static uint32_t mqtt_remaining_ms(TickType_t t0, uint32_t budget_ms)
 {
     uint32_t elapsed = (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount() - t0);
-    return (elapsed < MQTT_SERVICE_MAX_RESP_MS) ? (MQTT_SERVICE_MAX_RESP_MS - elapsed) : 1U;
+    return (elapsed < budget_ms) ? (budget_ms - elapsed) : 1U;
 }
 
 /**
@@ -47,7 +56,7 @@ static simcom_err_t mqtt_service_wait_result(const char *key_word, TickType_t t0
     char prefix[16];
     snprintf(prefix, sizeof(prefix), "%s:", key_word);
 
-    simcom_err_t err = simcom_wait_resp_for(prefix, mqtt_service_remaining_ms(t0));
+    simcom_err_t err = simcom_wait_resp_for(prefix, mqtt_remaining_ms(t0, MQTT_SERVICE_MAX_RESP_MS));
     if (err != SIM_AT_OK)
     {
         ESP_LOGE(TAG, "No llego %s dentro de los %u ms del manual", prefix,
@@ -416,64 +425,76 @@ simcom_err_t simcom_mqtt_server_disconnect(int client_index, int timeout)
     if (timeout < 0 || timeout > 180)
         return SIM_AT_ERR_INVALID_ARG;
     
+    /* [DISC-URC] Respuestas segun el manual (18.2.9):
+     *   exito:  +CMQTTDISC: <idx>,0  OK        o bien   OK  ...  +CMQTTDISC: <idx>,0
+     *   falla:  OK  ...  +CMQTTDISC: <idx>,<err>   /   ERROR   /   +CMQTTDISC: <idx>,<err>  ERROR
+     *
+     * Antes, en el caso "OK y despues la URC" se buscaba la URC en el acto, sin
+     * esperarla. Si todavia no habia llegado, se devolvia SIM_AT_ERR_RESPONSE SIN LOG, y
+     * simcom_module_mqtt_stop() cortaba ahi: no se ejecutaban ni CMQTTREL ni CMQTTSTOP.
+     * Visto en campo en todos los ciclos de la v0.5.1 previa a este fix.
+     *
+     * Presupuesto: el <timeout> que se le pasa al modem + MQTT_DISC_URC_MARGIN_MS, para
+     * toda la transaccion (en la primera variante de exito el OK llega recien al final). */
+    const uint32_t budget_ms = (timeout > 0)
+        ? (uint32_t)timeout * 1000U + MQTT_DISC_URC_MARGIN_MS
+        : MQTT_CONNECT_URC_TIMEOUT_MS;      // <timeout> 0 = sin timeout en el modem
+    const TickType_t t0 = xTaskGetTickCount();
+
     //Build command
     char cmd[SIM_AT_MAX_CMD_LEN];
     snprintf(cmd, SIM_AT_MAX_CMD_LEN, "AT+CMQTTDISC=%d,%d\r\n", client_index, timeout);
-    
+
     //Send command
-    simcom_err_t err = simcom_cmd_sync(cmd, 9000);
+    simcom_err_t err = simcom_cmd_sync(cmd, budget_ms);
     if (err != SIM_AT_OK)
-    {   
+    {
         ESP_LOGE(TAG, "Error with AT+CMQTTDISC commands: %s", simcom_err_to_str(err));
         return err;
     }
-    
-    //Parse response
+
+    // Fase 1: la URC antes del terminador, un OK solo, o ERROR
     char resp[SIM_AT_MAX_RESP_LEN];
-    char *data;
-    simcom_responses_err_t resp_err = simcom_read_resp_values(resp, "+CMQTTDISC", &data);   
-    
+    char *data = NULL;
+    simcom_responses_err_t resp_err = simcom_read_resp_values(resp, "+CMQTTDISC", &data);
+
+    // Fase 2: si vino el OK primero, la URC llega despues
     if (resp_err == SIM_AT_RESPONSE_COMMAND_OK)
     {
-        resp_err = simcom_read_resp_values(resp, "+CMQTTDISC", &data);
-        if (resp_err == SIM_AT_RESPONSE_OK)
+        err = simcom_wait_resp_for("+CMQTTDISC:", mqtt_remaining_ms(t0, budget_ms));
+        if (err != SIM_AT_OK)
         {
-            int aux, err_code;
-            if (sscanf(data, "%d,%d", &aux, &err_code) != 2)
-                return SIM_AT_ERR_RESPONSE;
-            
-            if (err_code != SIM_MQTT_OK)
-            {
-                ESP_LOGE(TAG, "Error disconnecting MQTT server: %s", simcom_mqtt_err_to_str(err_code));
-                return SIM_AT_ERR_RESPONSE;
-            }
-            return SIM_AT_OK;   
+            ESP_LOGE(TAG, "No llego +CMQTTDISC: dentro de %lu ms", (unsigned long)budget_ms);
+            return SIMCOM_ERR_TIMEOUT;
         }
-    }
-
-    if (resp_err == SIM_AT_RESPONSE_OK)
-    {
-        int aux, err_code;
-        if (sscanf(data, "%d,%d", &aux, &err_code) != 2)
-            return SIM_AT_ERR_RESPONSE;
-        ESP_LOGE(TAG, "Error disconnecting MQTT server: %s", simcom_mqtt_err_to_str(err_code));
-        return SIM_AT_ERR_RESPONSE;
+        resp_err = mqtt_read_urc("+CMQTTDISC", resp, &data);
     }
 
     if (resp_err == SIM_AT_RESPONSE_ERR_COMMAND_ERROR)
     {
-        resp_err = simcom_read_resp_values(resp, "+CMQTTDISC", &data);
-        if (resp_err == SIM_AT_RESPONSE_OK)
-        {
-            int aux, err_code;
-            if (sscanf(data, "%d,%d", &aux, &err_code) != 2)
-                return SIM_AT_ERR_RESPONSE;
-            ESP_LOGE(TAG, "Error disconnecting MQTT server: %s", simcom_mqtt_err_to_str(err_code));
-            return SIM_AT_ERR_RESPONSE;
-        }
+        ESP_LOGE(TAG, "AT+CMQTTDISC: ERROR");
+        return SIM_AT_ERR_RESPONSE;
     }
-    
-    return SIM_AT_ERR_RESPONSE;
+
+    if (resp_err != SIM_AT_RESPONSE_OK)
+    {
+        ESP_LOGE(TAG, "No se pudo leer +CMQTTDISC: %s", simcom_resp_err_to_str(resp_err));
+        return SIM_AT_ERR_RESPONSE;
+    }
+
+    int aux, err_code;
+    if (sscanf(data, "%d,%d", &aux, &err_code) != 2)
+        return SIM_AT_ERR_RESPONSE;
+
+    if (err_code != SIM_MQTT_OK)
+    {
+        ESP_LOGE(TAG, "Error disconnecting MQTT server: %s", simcom_mqtt_err_to_str(err_code));
+        return SIM_AT_ERR_RESPONSE;
+    }
+
+    ESP_LOGI(TAG, "+CMQTTDISC: 0 en %lu ms",
+             (unsigned long)pdTICKS_TO_MS(xTaskGetTickCount() - t0));
+    return SIM_AT_OK;
 }
 
 simcom_err_t simcom_mqtt_topic_set(int client_index, const char* topic)
