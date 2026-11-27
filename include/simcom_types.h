@@ -42,6 +42,7 @@ typedef struct {
     SIM_AT_ERR_ABORTED = -9,
     SIM_AT_ERR_RESPONSE = -10,
     SIMCOM_ERR_MODEM_RESET = -11,
+    SIM_AT_ERR_ALREADY = -12,  /* el modulo ya estaba en el estado pedido (ej: CMQTTSTART con el servicio arrancado) */
 } simcom_err_t;
 // TODO: Completar con los errores que faltan capaz?
 

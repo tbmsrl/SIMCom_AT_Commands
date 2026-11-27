@@ -147,7 +147,9 @@ const char *simcom_err_to_str(simcom_err_t err)
     case SIM_AT_ERR_NOT_INIT:       return "SIM_AT_ERR_NOT_INIT";
     case SIM_AT_ERR_OVERFLOW:       return "SIM_AT_ERR_OVERFLOW";
     case SIM_AT_ERR_ABORTED:        return "SIM_AT_ERR_ABORTED";
+    case SIM_AT_ERR_RESPONSE:       return "SIM_AT_ERR_RESPONSE";
     case SIMCOM_ERR_MODEM_RESET:    return "SIMCOM_ERR_MODEM_RESET";
+    case SIM_AT_ERR_ALREADY:        return "SIM_AT_ERR_ALREADY";
     default:                        return "INVALID ERR";
     }
     return "INVALID ERR";

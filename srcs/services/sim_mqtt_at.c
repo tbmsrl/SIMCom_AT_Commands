@@ -1,11 +1,84 @@
 #include "simcom.h"
 #include "at/sim_at.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 static const char *TAG = "mqtt_at";
 
 /* [ASYNC-FIX] Tope de espera de la URC +CMQTTCONNECT, en ms. El loop viejo daba 5
  * vueltas de 200 ms (1 s efectivo) aunque el timeout del comando fuera de 9 s. */
 #define MQTT_CONNECT_URC_TIMEOUT_MS   9000
+
+/* [START-URC] Max Response Time de AT+CMQTTSTART y AT+CMQTTSTOP segun el A76XX Series
+ * AT Command Manual V1.12, 18.2.1 y 18.2.2: 12000 ms. Es el tope de la transaccion
+ * ENTERA (OK + URC), asi que se cuenta desde que se manda el comando y no se reinicia
+ * al recibir el OK: en el peor caso se esperan 12 s, no 12 + 12.
+ *
+ * Solo se paga en el caso de falla. En el normal wait_resp_for() vuelve apenas llega
+ * la URC (granularidad 20 ms); con el PDP ya activo son unos cientos de ms (en el
+ * campo, START + ACCQ + CONNECT completos tardan ~600 ms).
+ *
+ * Por que no un tope mas corto: cortar antes del maximo documentado deja el servicio
+ * a medio arrancar en el modem, que sobrevive al deep sleep. El ciclo siguiente se
+ * encuentra con ERROR ("ya iniciado") y tiene que hacer el teardown completo, o sea
+ * que se pierde el ciclo igual y encima se paga mas radio en el siguiente. */
+#define MQTT_SERVICE_MAX_RESP_MS      12000U
+
+static simcom_responses_err_t mqtt_read_urc(const char *key_word, char *resp, char **data);
+
+/**
+ * [START-URC] Lo que queda del presupuesto de MQTT_SERVICE_MAX_RESP_MS desde t0.
+ * Nunca devuelve 0: wait_resp_for(0) significa "timeout por defecto", no "nada".
+ * Con 1 ms igual revisa el buffer una vez antes de rendirse.
+ */
+static uint32_t mqtt_service_remaining_ms(TickType_t t0)
+{
+    uint32_t elapsed = (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount() - t0);
+    return (elapsed < MQTT_SERVICE_MAX_RESP_MS) ? (MQTT_SERVICE_MAX_RESP_MS - elapsed) : 1U;
+}
+
+/**
+ * [START-URC] Espera y parsea la URC de resultado de CMQTTSTART / CMQTTSTOP
+ * ("+CMQTTSTART: <err>" / "+CMQTTSTOP: <err>"), que llega DESPUES del OK.
+ * Devuelve SIM_AT_OK solo si <err> == 0.
+ */
+static simcom_err_t mqtt_service_wait_result(const char *key_word, TickType_t t0)
+{
+    char prefix[16];
+    snprintf(prefix, sizeof(prefix), "%s:", key_word);
+
+    simcom_err_t err = simcom_wait_resp_for(prefix, mqtt_service_remaining_ms(t0));
+    if (err != SIM_AT_OK)
+    {
+        ESP_LOGE(TAG, "No llego %s dentro de los %u ms del manual", prefix,
+                 (unsigned)MQTT_SERVICE_MAX_RESP_MS);
+        return SIMCOM_ERR_TIMEOUT;
+    }
+
+    char resp[SIM_AT_MAX_RESP_LEN];
+    char *data = NULL;
+    simcom_responses_err_t resp_err = mqtt_read_urc(key_word, resp, &data);
+    if (resp_err != SIM_AT_RESPONSE_OK)
+    {
+        ESP_LOGE(TAG, "No se pudo leer %s: %s", prefix, simcom_resp_err_to_str(resp_err));
+        return SIM_AT_ERR_RESPONSE;
+    }
+
+    int err_code;
+    if (sscanf(data, "%d", &err_code) != 1)
+        return SIM_AT_ERR_RESPONSE;
+
+    if (err_code != SIM_MQTT_OK)
+    {
+        ESP_LOGE(TAG, "%s %d (%s)", prefix, err_code, simcom_mqtt_err_to_str(err_code));
+        return SIM_AT_ERR_INTERNAL;
+    }
+
+    /* Latencia real de la URC: con esto se puede ajustar el tope con datos de campo. */
+    ESP_LOGI(TAG, "%s 0 en %lu ms", prefix,
+             (unsigned long)pdTICKS_TO_MS(xTaskGetTickCount() - t0));
+    return SIM_AT_OK;
+}
 
 /**
  * [URC-READ-FIX] Lee una URC diferida salteando el "OK" del comando.
@@ -83,81 +156,88 @@ const char* simcom_mqtt_err_to_str(sim_mqtt_err_codes_t err)
     }
 }
 
+/**
+ * [START-URC] Respuestas segun el manual (18.2.1):
+ *   exito:        OK  ...  +CMQTTSTART: 0
+ *   falla:        OK  ...  +CMQTTSTART: <err>
+ *   ya arrancado: ERROR
+ *
+ * Antes se leia el OK y se buscaba la URC en el acto, sin esperarla. Si todavia no
+ * habia llegado (el modem esta activando el PDP), el buffer estaba vacio y se
+ * devolvia SIM_AT_ERR_RESPONSE: el mismo codigo que el caso "ya arrancado". El caller
+ * lo tomaba como servicio heredado de otro ciclo, hacia el teardown y el reintento
+ * caia en la misma carrera. Visto en campo incluso recien encendido el modem, donde
+ * no puede haber nada heredado.
+ *
+ * Devuelve: SIM_AT_OK, SIM_AT_ERR_ALREADY (ya arrancado), SIMCOM_ERR_TIMEOUT (no llego
+ * la URC), SIM_AT_ERR_INTERNAL (<err> != 0) o SIM_AT_ERR_RESPONSE.
+ */
 simcom_err_t simcom_mqtt_service_start(void)
 {
-    //Enviar comando
-    simcom_err_t err = simcom_cmd_sync("AT+CMQTTSTART\r\n", 12000);
+    const TickType_t t0 = xTaskGetTickCount();
+
+    simcom_err_t err = simcom_cmd_sync("AT+CMQTTSTART\r\n", MQTT_SERVICE_MAX_RESP_MS);
     if (err != SIM_AT_OK)
-    {   
+    {
         ESP_LOGE(TAG, "Error with AT+CMQTTSTART commands: %s", simcom_err_to_str(err));
         return err;
     }
 
-    //Leer OK (o ERROR si ya inició)
+    // Fase 1: OK (o ERROR si ya estaba arrancado)
     char resp[SIM_AT_MAX_RESP_LEN];
     simcom_responses_err_t resp_err = simcom_resp_read_ok(resp);
 
-    if (strstr(resp, "ERROR") != NULL)
+    if (resp_err == SIM_AT_RESPONSE_ERR_COMMAND_ERROR)
     {
         ESP_LOGW(TAG, "MQTT ya se encuentra inicializado (ERROR response)");
-        return SIM_AT_ERR_RESPONSE; 
+        return SIM_AT_ERR_ALREADY;
     }
-    
+
     if (resp_err != SIM_AT_RESPONSE_COMMAND_OK)
     {
         ESP_LOGE(TAG, "Ok response was not received: %s", simcom_resp_err_to_str(resp_err));
         return SIM_AT_ERR_RESPONSE;
-    } 
-
-    // -- Parse response --
-    char *data = NULL;
-    resp_err = simcom_read_resp_values(resp, "+CMQTTSTART", &data);
-    
-    if (resp_err != SIM_AT_RESPONSE_OK)
-    {
-        ESP_LOGE(TAG, "Error con la respuesta +CMQTTSTART: %s", simcom_resp_err_to_str(resp_err));
-        return SIM_AT_ERR_RESPONSE;
-    }   
-    
-    //Extraer el código de error
-    int err_code;
-    if (sscanf(data, "%d", &err_code) != 1)
-        return SIM_AT_ERR_RESPONSE;
-
-    if (err_code != SIM_MQTT_OK)
-    {
-        ESP_LOGE(TAG, "Error starting MQTT service: %s", simcom_mqtt_err_to_str(err_code));
-        return SIM_AT_ERR_INTERNAL;
     }
 
-    //Si todo salió bien, devolver OK!
-    return SIM_AT_OK;
+    // Fase 2: la URC con el resultado, que llega despues del OK
+    return mqtt_service_wait_result("+CMQTTSTART", t0);
 }
 
+/**
+ * [START-URC] Respuestas segun el manual (18.2.2):
+ *   exito:        OK  ...  +CMQTTSTOP: 0
+ *   falla:        +CMQTTSTOP: <err>  ERROR
+ *   ya parado:    ERROR
+ *
+ * Antes se volvia apenas llegaba el OK, con el stop todavia en curso en el modem. Al
+ * reiniciar el servicio (STOP y enseguida START) el START podia caer sobre un stop a
+ * medio hacer. Ahora se espera la URC.
+ */
 simcom_err_t simcom_mqtt_service_stop(void)
 {
-    // Send command
-    simcom_err_t err = simcom_cmd_sync("AT+CMQTTSTOP\r\n", 12000);
+    const TickType_t t0 = xTaskGetTickCount();
+
+    simcom_err_t err = simcom_cmd_sync("AT+CMQTTSTOP\r\n", MQTT_SERVICE_MAX_RESP_MS);
     if (err != SIM_AT_OK)
-    {   
+    {
         ESP_LOGE(TAG, "Error with AT+CMQTTSTOP commands: %s", simcom_err_to_str(err));
         return err;
     }
-    
-    // Parse response
+
+    // Fase 1: OK, ERROR solo (ya parado) o "+CMQTTSTOP: <err>" + ERROR (falla)
     char resp[SIM_AT_MAX_RESP_LEN];
-    char *data;
+    char *data = NULL;
     simcom_responses_err_t resp_err = simcom_read_resp_values(resp, "+CMQTTSTOP", &data);
-    
+
     if (resp_err == SIM_AT_RESPONSE_COMMAND_OK)
-        return SIM_AT_OK;
-    
+        return mqtt_service_wait_result("+CMQTTSTOP", t0);    // Fase 2
+
     if (resp_err == SIM_AT_RESPONSE_ERR_COMMAND_ERROR)
     {
         ESP_LOGW(TAG, "MQTT service already stopped");
         return SIM_AT_OK;
     }
-    
+
     if (resp_err == SIM_AT_RESPONSE_OK)
     {
         int err_code;
