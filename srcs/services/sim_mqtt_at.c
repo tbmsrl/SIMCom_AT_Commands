@@ -5,9 +5,19 @@
 
 static const char *TAG = "mqtt_at";
 
-/* [ASYNC-FIX] Tope de espera de la URC +CMQTTCONNECT, en ms. El loop viejo daba 5
- * vueltas de 200 ms (1 s efectivo) aunque el timeout del comando fuera de 9 s. */
-#define MQTT_CONNECT_URC_TIMEOUT_MS   9000
+/* [CONNECT-URC] Tope de la transaccion ENTERA de AT+CMQTTCONNECT (respuesta + resultado),
+ * contado desde que se manda el comando, igual que [START-URC].
+ *
+ * Antes eran dos esperas de 9 s: 9 s al OK y otros 9 s a la URC. Visto en campo con una
+ * SIM sin credito (red e IP OK, el trafico no pasa): el modem no manda el OK, y recien a
+ * los 21,6 s contesta "+CMQTTCONNECT: 0,15" + "ERROR" (formato c del manual, A7600 Series
+ * AT Command Manual V1.01, 18.2.8). Cortar a los 9 s no ahorraba radio, porque el modem
+ * seguia con el connect y no atendia nada mas: el AT+CFUN=0 siguiente quedaba en cola
+ * 12,5 s y se comia ese "ERROR" como si fuera suyo.
+ *
+ * 25 s = los 21,6 s medidos mas margen. El manual no da Max Response Time. En el caso
+ * normal no se paga nada: cmd_sync y wait_resp_for vuelven apenas llega la respuesta. */
+#define MQTT_CONNECT_MAX_RESP_MS      25000U
 
 /* [START-URC] Max Response Time de AT+CMQTTSTART y AT+CMQTTSTOP segun el A76XX Series
  * AT Command Manual V1.12, 18.2.1 y 18.2.2: 12000 ms. Es el tope de la transaccion
@@ -32,6 +42,11 @@ static const char *TAG = "mqtt_at";
  * para no cortar justo cuando el modem esta por avisar que fallo. Solo se paga si el
  * modem ya agoto su propio timeout. */
 #define MQTT_DISC_URC_MARGIN_MS       200U
+
+/* [CONNECT-URC] Presupuesto de AT+CMQTTDISC cuando se le pasa <timeout> 0 (sin timeout en
+ * el modem). Antes reusaba el tope de 9 s del connect; se separo al subir ese a 25 s para
+ * que el disconnect no cambie. */
+#define MQTT_DISC_DEFAULT_BUDGET_MS   9000U
 
 static simcom_responses_err_t mqtt_read_urc(const char *key_word, char *resp, char **data);
 
@@ -357,39 +372,58 @@ simcom_err_t simcom_mqtt_server_connect(int client_index, const char* server_add
              "AT+CMQTTCONNECT=%d,\"%s\",%d,%d\r\n",
              client_index, server_addr, keepalive_time, clean_session);
 
-    //Send command
-    simcom_err_t err = simcom_cmd_sync(cmd, 9000);
-    ESP_LOGD(TAG, "[MQTT_CONNECT] cmd_sync ret: %d (%s)", err, simcom_err_to_str(err));
+    /* [CONNECT-URC] El manual (18.2.8) da cuatro formatos de respuesta:
+     *   a) OK + "+CMQTTCONNECT: <i>,0"        exito
+     *   b) OK + "+CMQTTCONNECT: <i>,<err>"    falla
+     *   c) "+CMQTTCONNECT: <i>,<err>" + ERROR falla, SIN OK (el caso visto sin credito)
+     *   d) ERROR                              falla, sin resultado
+     * cmd_sync vuelve con el OK (a, b) o con el ERROR (c, d). En (c) el resultado ya esta
+     * en el buffer, y el ERROR que lo sigue lo descarta el cmd_sync del comando siguiente.
+     * Todo se cuenta desde t0, asi que el peor caso son 25 s, no 25 + 25. */
+    const TickType_t t0 = xTaskGetTickCount();
 
+    simcom_err_t err = simcom_cmd_sync(cmd, MQTT_CONNECT_MAX_RESP_MS);
     if (err != SIM_AT_OK)
     {
-        ESP_LOGE(TAG, "AT+CMQTTCONNECT failed: %s", simcom_err_to_str(err));
+        ESP_LOGE(TAG, "AT+CMQTTCONNECT sin respuesta en %u ms: %s",
+                 (unsigned)MQTT_CONNECT_MAX_RESP_MS, simcom_err_to_str(err));
         return err;
     }
 
-    /* [ASYNC-FIX] Antes: loop de 5 x read_resp_values() con 200 ms de espera fija.
-     * Dos problemas. Uno, cada vuelta en vacio consumia lo que hubiera en el buffer y
-     * dejaba un log por iteracion. Dos, el tope real eran 5 vueltas, no un tiempo: si la
-     * URC tardaba mas de ~1 s se perdia aunque el timeout del comando fuera de 9 s.
-     *
-     * wait_resp_for() espera la linea puntual por contenido, con granularidad de 20 ms y
-     * un tope en tiempo de reloj. */
     char resp[SIM_AT_MAX_RESP_LEN];
     char *data = NULL;
 
-    err = simcom_wait_resp_for("+CMQTTCONNECT:", MQTT_CONNECT_URC_TIMEOUT_MS);
-    if (err != SIM_AT_OK)
+    simcom_responses_err_t resp_err = mqtt_read_urc("+CMQTTCONNECT", resp, &data);
+
+    /* (a) o (b) con el resultado todavia en camino: el buffer se vacio tras el OK. */
+    if (resp_err == SIM_AT_RESPONSE_ERR_COMMAND_INVALID)
     {
-        ESP_LOGE(TAG, "No +CMQTTCONNECT URC received (%s)", simcom_err_to_str(err));
+        err = simcom_wait_resp_for("+CMQTTCONNECT:", mqtt_remaining_ms(t0, MQTT_CONNECT_MAX_RESP_MS));
+        if (err != SIM_AT_OK)
+        {
+            ESP_LOGE(TAG, "No llego +CMQTTCONNECT: dentro de los %u ms",
+                     (unsigned)MQTT_CONNECT_MAX_RESP_MS);
+            return SIMCOM_ERR_TIMEOUT;
+        }
+        resp_err = mqtt_read_urc("+CMQTTCONNECT", resp, &data);
+    }
+
+    if (resp_err == SIM_AT_RESPONSE_ERR_COMMAND_ERROR)   // (d)
+    {
+        ESP_LOGE(TAG, "AT+CMQTTCONNECT respondio ERROR sin resultado (%lu ms)",
+                 (unsigned long)pdTICKS_TO_MS(xTaskGetTickCount() - t0));
         return SIM_AT_ERR_RESPONSE;
     }
 
-    simcom_responses_err_t resp_err = mqtt_read_urc("+CMQTTCONNECT", resp, &data);
     if (resp_err != SIM_AT_RESPONSE_OK)
     {
         ESP_LOGE(TAG, "No se pudo leer +CMQTTCONNECT: %s", simcom_resp_err_to_str(resp_err));
         return SIM_AT_ERR_RESPONSE;
     }
+
+    /* Latencia real del resultado, exito o falla: con esto se ajusta el tope con datos
+     * de campo y se ve cuanto le cuesta al modem rendirse. */
+    const unsigned long connect_ms = (unsigned long)pdTICKS_TO_MS(xTaskGetTickCount() - t0);
 
     //Parse response
     ESP_LOGD(TAG, "[MQTT_CONNECT] data: %s", data);
@@ -408,11 +442,12 @@ simcom_err_t simcom_mqtt_server_connect(int client_index, const char* server_add
         if (err_code == 19)
             ESP_LOGD(TAG, "Reusing existing MQTT connection");
 
+        ESP_LOGI(TAG, "+CMQTTCONNECT: %d en %lu ms", err_code, connect_ms);  // [CONNECT-URC]
         return SIM_AT_OK;
     }
 
-    ESP_LOGE(TAG, "MQTT connect failed: %s",
-             simcom_mqtt_err_to_str(err_code));
+    ESP_LOGE(TAG, "MQTT connect failed: %d (%s) en %lu ms",                   // [CONNECT-URC]
+             err_code, simcom_mqtt_err_to_str(err_code), connect_ms);
 
     return SIM_AT_ERR_RESPONSE;
 }
@@ -438,7 +473,7 @@ simcom_err_t simcom_mqtt_server_disconnect(int client_index, int timeout)
      * toda la transaccion (en la primera variante de exito el OK llega recien al final). */
     const uint32_t budget_ms = (timeout > 0)
         ? (uint32_t)timeout * 1000U + MQTT_DISC_URC_MARGIN_MS
-        : MQTT_CONNECT_URC_TIMEOUT_MS;      // <timeout> 0 = sin timeout en el modem
+        : MQTT_DISC_DEFAULT_BUDGET_MS;      // <timeout> 0 = sin timeout en el modem
     const TickType_t t0 = xTaskGetTickCount();
 
     //Build command
